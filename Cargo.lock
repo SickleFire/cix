@@ -193,6 +193,7 @@ dependencies = [
  "colored",
  "dirs",
  "ignore",
+ "regex",
  "tantivy",
  "tree-sitter",
  "tree-sitter-rust",
