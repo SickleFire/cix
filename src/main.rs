@@ -6,12 +6,13 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
 use tantivy::schema::*;
 use tantivy::{Index, ReloadPolicy, TantivyDocument, Term, doc};
 
 // Import parser functions from library
 use cix::parser::{parse_rust_symbols, print_ast};
+
+mod search;
 
 #[derive(ClapParser, Debug)]
 #[command(
@@ -21,7 +22,7 @@ use cix::parser::{parse_rust_symbols, print_ast};
     about = "Instant BM25 indexed code search engine"
 )]
 struct Cli {
-    /// Search query term
+    /// Search content, "quoted phrases", stack_tr*, path:src/main.rs or file:Cargo.toml
     #[arg(required_unless_present = "symbols", required_unless_present_all = ["clean", "ast"])]
     search_query: Option<String>,
 
@@ -95,7 +96,11 @@ fn main() -> tantivy::Result<()> {
     if let Some(ref file_path) = cli.symbols {
         match fs::read_to_string(file_path) {
             Ok(content) => {
-                println!("{} {}", "Symbols for file:".cyan().bold(), file_path.green());
+                println!(
+                    "{} {}",
+                    "Symbols for file:".cyan().bold(),
+                    file_path.green()
+                );
                 let symbols = parse_rust_symbols(&content);
                 for sym in symbols {
                     println!(
@@ -224,15 +229,21 @@ fn main() -> tantivy::Result<()> {
         .try_into()?;
     let searcher = reader.searcher();
 
-    let query_parser = QueryParser::for_index(&index, vec![content]);
-    let query = match query_parser.parse_query(query_arg) {
-        Ok(q) => q,
-        Err(_) => {
-            eprintln!("Invalid query format.");
-            return Ok(());
-        }
-    };
+    let (query, highlight) =
+        match search::parse(&index, &target_path, file_path, content, query_arg) {
+            Ok(q) => q,
+            Err(_) => {
+                eprintln!("Invalid query format.");
+                return Ok(());
+            }
+        };
 
+    let highlight = highlight.filter(|s| !s.is_empty()).and_then(|needle| {
+        regex::RegexBuilder::new(&regex::escape(needle))
+            .case_insensitive(true)
+            .build()
+            .ok()
+    });
     let top_docs = searcher.search(&query, &TopDocs::with_limit(result_limit).and_offset(0))?;
 
     println!(
@@ -258,15 +269,15 @@ fn main() -> tantivy::Result<()> {
             path_val.bold().green()
         );
 
+        let Some(needle) = &highlight else { continue };
         let lines: Vec<&str> = content_val.lines().collect();
         let total_lines = lines.len();
-        let query_lower = query_arg.to_lowercase();
 
         let matching_indices: Vec<usize> = lines
             .iter()
             .enumerate()
             .filter_map(|(idx, line): (usize, &&str)| {
-                if line.to_lowercase().contains(&query_lower) {
+                if needle.is_match(line) {
                     Some(idx)
                 } else {
                     None
@@ -306,7 +317,9 @@ fn main() -> tantivy::Result<()> {
 
                 if is_match {
                     let line_num = format!("Line {:>4}:", i + 1).blue().bold();
-                    let highlighted = highlight_match(line_str, query_arg);
+                    let highlighted = needle.replace_all(line_str, |m: &regex::Captures<'_>| {
+                        m[0].bold().red().to_string()
+                    });
                     println!("  {} {}", line_num, highlighted);
                 } else {
                     let line_num = format!("Line {:>4}:", i + 1).dimmed();
@@ -330,25 +343,4 @@ fn is_indexable_file(path_str: &str) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| allowed_extensions.contains(&ext.to_lowercase().as_str()))
         .unwrap_or(false)
-}
-
-fn highlight_match(line: &str, query: &str) -> String {
-    if query.is_empty() {
-        return line.to_string();
-    }
-
-    let mut highlighted = String::new();
-    let line_lower = line.to_lowercase();
-    let query_lower = query.to_lowercase();
-    let query_len = query.len();
-
-    let mut last_end = 0;
-    for (start, _) in line_lower.match_indices(&query_lower) {
-        highlighted.push_str(&line[last_end..start]);
-        let matched_text = &line[start..start + query_len];
-        highlighted.push_str(&matched_text.bold().red().to_string());
-        last_end = start + query_len;
-    }
-    highlighted.push_str(&line[last_end..]);
-    highlighted
 }
